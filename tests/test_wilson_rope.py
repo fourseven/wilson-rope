@@ -3,6 +3,7 @@
 import torch
 
 from wilson_rope import (
+    HAS_TRITON,
     HouseholderWYGaugeAttention,
     HouseholderWYRecurrentMixer,
     WilsonGaugeAttention,
@@ -199,6 +200,122 @@ def test_householder_wy_gauge_transport_cancellation_and_causality():
         pass
 
 
+def test_householder_wy_b1_b2_i2_i3_regressions():
+    # B1: Degenerate/tiny/zero reflection vectors stay strictly orthogonal with finite gradients
+    for d in (4, 8):
+        u = torch.zeros(1, 1, 5, 1, d, dtype=torch.float32, requires_grad=True)
+        u_tiny = torch.zeros(1, 1, 5, 1, d, dtype=torch.float32)
+        u_tiny[:, :, 0, :, 0] = 1e-6  # exact Astra B1 edge case!
+        u_tiny[:, :, 1, :, 1] = 1e-7
+        u_tiny[:, :, 2] = torch.randn(1, 1, 1, d)
+        u_tiny.requires_grad_(True)
+        q = torch.randn(1, 1, 5, 1, d, requires_grad=True)
+        k = torch.randn(1, 1, 5, 1, d, requires_grad=True)
+        v = torch.randn(1, 1, 5, 1, d, requires_grad=True)
+        for u_in in (u, u_tiny):
+            qr, kr, vr = fused_householder_qkv(u_in, q, k, v)
+            out = fused_householder_out(u_in, vr)
+            assert (out - v).abs().max().item() < 1e-5, "Degenerate u broke exact orthogonality!"
+            (qr.sum() + out.sum()).backward()
+            assert torch.isfinite(u_in.grad).all()
+            assert torch.isfinite(q.grad).all() and torch.isfinite(v.grad).all()
+            u_in.grad = None; q.grad = None; k.grad = None; v.grad = None
+
+    # B2: AMP autocast(enabled=True) must NOT silently downcast WY matmuls (Astra seed-89 T=1024 repro!)
+    torch.manual_seed(89)
+    B, H, T_len, Kb, D = 1, 1, 1024, 1, 8
+    e_last = torch.zeros(D); e_last[-1] = 1.0
+    u_near = e_last.view(1, 1, 1, 1, D) + 0.05 * torch.randn(B, H, T_len, Kb, D)
+    v_bf16 = torch.randn(B, H, T_len, Kb, D, dtype=torch.bfloat16)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+        _, _, vr = householder_wy_qkv_pytorch(u_near.to(torch.bfloat16), v_bf16, v_bf16, v_bf16)
+        rt = householder_wy_out_pytorch(u_near.to(torch.bfloat16), vr)
+    amp_err = (rt.float() - v_bf16.float()).abs().max().item()
+    assert amp_err < 0.05, f"Autocast corrupted WY accumulation! err={amp_err}"
+
+    # I2: Preserve individual dtypes (q/k/v) & validate odd head_dim with base RoPE / bad chunk_size
+    u32 = torch.randn(1, 1, 8, 1, 4, dtype=torch.float32)
+    q32 = torch.randn(1, 1, 8, 1, 4, dtype=torch.float32)
+    k16 = torch.randn(1, 1, 8, 1, 4, dtype=torch.bfloat16)
+    v32 = torch.randn(1, 1, 8, 1, 4, dtype=torch.float32)
+    qr, kr, vr = householder_wy_qkv_pytorch(u32, q32, k16, v32)
+    assert qr.dtype == q32.dtype and kr.dtype == k16.dtype and vr.dtype == v32.dtype
+
+    for bad_fn in [
+        lambda: HouseholderWYGaugeAttention(dim=30, n_heads=2, block_d=5, use_base_rope=True),
+        lambda: HouseholderWYGaugeAttention(dim=64, n_heads=2, block_d=8, chunk_size=0),
+        lambda: HouseholderWYRecurrentMixer(dim=64, n_heads=2, chunk_size=-1),
+    ]:
+        try:
+            bad_fn()
+            raise AssertionError("Expected ValueError for invalid Householder config")
+        except ValueError:
+            pass
+
+    # I3: Direct FP64 gradcheck on Householder QKV + Out + WY RNN (including strided tensors & unused v!)
+    torch.manual_seed(33)
+    u64 = torch.randn(1, 1, 6, 1, 4, dtype=torch.float64, requires_grad=True)
+    q64 = torch.randn(1, 1, 6, 1, 4, dtype=torch.float64, requires_grad=True)
+    k64 = torch.randn(1, 1, 6, 1, 4, dtype=torch.float64, requires_grad=True)
+    v64 = torch.randn(1, 1, 6, 1, 4, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(
+        lambda u_, q_, k_, v_: householder_wy_out_pytorch(u_, householder_wy_qkv_pytorch(u_, q_, k_, v_, chunk_size=4)[0], chunk_size=4),
+        (u64, q64, k64, v64),
+    )
+    b64 = torch.rand(1, 1, 6, dtype=torch.float64, requires_grad=True) * 2.0
+    assert torch.autograd.gradcheck(
+        lambda q_, k_, v_, b_: chunkwise_householder_wy_rnn(q_, k_, v_, b_, chunk_size=4, init_eye=True),
+        (q64.squeeze(3), k64.squeeze(3), v64.squeeze(3), b64),
+    )
+
+
+def test_cuda_triton_householder_regressions():
+    """CUDA+Triton regression suite (B1 tiny/zero u, D=4/8/16, T=1/19/256, strided, dvr=None, FP16 AMP)."""
+    if not (HAS_TRITON and torch.cuda.is_available()):
+        return
+    for D in (4, 8, 16):
+        for T in (1, 19, 256):
+            torch.manual_seed(D * 100 + T)
+            u = torch.randn(2, 2, T, 2, D, device="cuda")
+            u[:, :, 0, 0, :] = 0.0
+            if T > 1:
+                u[:, :, 1, 0, :] = 0.0
+                u[:, :, 1, 0, 0] = 1e-6  # Astra B1 exact repro!
+            q = torch.randn(2, 2, T, 2, D, device="cuda").transpose(1, 2).transpose(1, 2)
+            k = torch.randn(2, 2, T, 2, D, device="cuda")
+            v = torch.randn(2, 2, T, 2, D, device="cuda")
+            u1, q1, k1, v1 = [t.clone().detach().requires_grad_(True) for t in (u, q, k, v)]
+            u2, q2, k2, v2 = [t.clone().detach().requires_grad_(True) for t in (u, q, k, v)]
+            qr1, kr1, _ = householder_wy_qkv_pytorch(u1, q1, k1, v1)
+            # Non-cancelling causal mix so dU is genuinely non-zero while v stays unused (dvr=None!)
+            s1 = torch.nn.functional.scaled_dot_product_attention(
+                qr1.flatten(-2), kr1.flatten(-2), kr1.flatten(-2), is_causal=True
+            ).view_as(qr1)
+            o1 = householder_wy_out_pytorch(u1, s1)
+            g = torch.randn_like(o1)
+            (o1 * g).sum().backward()
+            qr2, kr2, _ = fused_householder_qkv(u2, q2, k2, v2)
+            s2 = torch.nn.functional.scaled_dot_product_attention(
+                qr2.flatten(-2), kr2.flatten(-2), kr2.flatten(-2), is_causal=True
+            ).view_as(qr2)
+            o2 = fused_householder_out(u2, s2)
+            (o2 * g).sum().backward()
+            assert torch.allclose(o1, o2, atol=2e-4, rtol=1e-3), f"Fwd fail D={D} T={T}: {(o1-o2).abs().max().item()}"
+            assert torch.allclose(u1.grad, u2.grad, atol=2e-3, rtol=2e-3), f"dU fail D={D} T={T}: {(u1.grad-u2.grad).abs().max().item()}"
+            assert torch.allclose(q1.grad, q2.grad, atol=2e-4, rtol=1e-3), f"dQ fail D={D} T={T}: {(q1.grad-q2.grad).abs().max().item()}"
+            assert torch.isfinite(u2.grad).all()
+    # B2 CUDA FP16 autocast check at T=1024
+    torch.manual_seed(89)
+    e_last = torch.zeros(8, device="cuda"); e_last[-1] = 1.0
+    u_near = (e_last.view(1, 1, 1, 1, 8) + 0.05 * torch.randn(1, 1, 1024, 1, 8, device="cuda")).half()
+    v_fp16 = torch.randn(1, 1, 1024, 1, 8, device="cuda", dtype=torch.float16)
+    with torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=True):
+        _, _, vr = householder_wy_qkv_pytorch(u_near, v_fp16, v_fp16, v_fp16)
+        rt = householder_wy_out_pytorch(u_near, vr)
+    assert (rt.float() - v_fp16.float()).abs().max().item() < 0.05
+    print("[CUDA TRITON REGRESSION PASS] D=4,8,16 x T=1,19,256 + B1 + B2 + dvr=None!")
+
+
 if __name__ == "__main__":
     test_wilson_line_prefix_cancellation()
     test_zero_gate_matches_repeated_freq_rope()
@@ -207,4 +324,6 @@ if __name__ == "__main__":
     test_validation_errors()
     test_householder_wy_fp64_exactness_and_rnn()
     test_householder_wy_gauge_transport_cancellation_and_causality()
+    test_householder_wy_b1_b2_i2_i3_regressions()
+    test_cuda_triton_householder_regressions()
     print("ALL TESTS PASSED!")

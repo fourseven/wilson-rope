@@ -51,6 +51,8 @@ class WilsonGaugeAttention(nn.Module):
         super().__init__()
         if mode not in VALID_MODES:
             raise ValueError(f"Unknown mode {mode!r}; expected one of {VALID_MODES}")
+        if dim <= 0 or n_heads <= 0:
+            raise ValueError("dim and n_heads must be positive")
         if dim % n_heads != 0:
             raise ValueError(f"dim ({dim}) must be divisible by n_heads ({n_heads})")
         if mode == "su2_hybrid" and n_heads < 2:
@@ -147,12 +149,12 @@ class HouseholderWYGaugeAttention(nn.Module):
 
     Extends WilsonGaugeAttention beyond SU(2) (det = +1) to full orthogonal O(d) (det = +-1):
       - Each token emits a unit reflection vector u_t in R^d (H_t = I - 2 u_t u_t^T, det = -1).
-      - Breaks the SU(2) parity wall on full S_5 (120 states) via lifted det=-1 no-op reflection.
-      - When use_base_rope=True, u_t initializes near the lifted axis e_{d-1} so H_t acts as +I
-        on coordinates 0..d-2 at init while base RoPE handles positional encoding; tilting u_t
-        smoothly activates full non-abelian O(d) transport.
-      - Automatically uses the register-resident fused Triton kernel on CUDA (for block_d in {4, 8, 16})
-        with exact Block UT Householder-WY fallback on CPU / FP64.
+      - When use_base_rope=True, u_t initializes near the lifted axis e_{d-1}: at alpha = 0,
+        H_t = diag(+1, ..., +1, -1) acts as exact +I on coordinates 0..d-2 while alternating
+        (-1)^{m-n} (pi-frequency sign flip) on the final coordinate d-1; tilting u_t away from
+        e_{d-1} smoothly activates full non-abelian O(d) transport.
+      - Automatically uses the fused Triton kernel on CUDA (for block_d in {4, 8, 16}, FP32/FP16/BF16)
+        with exact autocast-safe Block UT Householder-WY fallback on CPU / FP64.
     """
 
     def __init__(
@@ -166,6 +168,8 @@ class HouseholderWYGaugeAttention(nn.Module):
         chunk_size: int = 32,
     ):
         super().__init__()
+        if dim <= 0 or n_heads <= 0 or block_d <= 0 or chunk_size <= 0:
+            raise ValueError("dim, n_heads, block_d, and chunk_size must all be positive")
         if dim % n_heads != 0:
             raise ValueError(f"dim ({dim}) must be divisible by n_heads ({n_heads})")
         self.dim = dim
@@ -173,6 +177,8 @@ class HouseholderWYGaugeAttention(nn.Module):
         self.head_dim = dim // n_heads
         if self.head_dim % block_d != 0:
             raise ValueError(f"head_dim ({self.head_dim}) must be divisible by block_d ({block_d})")
+        if use_base_rope and self.head_dim % 2 != 0:
+            raise ValueError(f"head_dim ({self.head_dim}) must be even when use_base_rope=True")
         self.block_d = block_d
         self.n_blocks = self.head_dim // block_d
         self.use_base_rope = use_base_rope
@@ -255,6 +261,8 @@ class HouseholderWYRecurrentMixer(nn.Module):
         init_eye: bool = False,
     ):
         super().__init__()
+        if dim <= 0 or n_heads <= 0 or chunk_size <= 0:
+            raise ValueError("dim, n_heads, and chunk_size must all be positive")
         if dim % n_heads != 0:
             raise ValueError(f"dim ({dim}) must be divisible by n_heads ({n_heads})")
         self.dim = dim

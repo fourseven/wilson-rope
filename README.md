@@ -125,34 +125,49 @@ At `lr=1e-3`, **`SU(2)` Full QKV** beat both conventional 32-frequency RoPE and 
 
 ---
 
-### 5. Round 6: Lifting Beyond $SU(2)$ ($\det = +1$) to Block-UT `Householder-WY` $O(d)$ ($\det = \pm 1$)
+### 5. Round 6 & Round 7: Lifting Beyond $SU(2)$ ($\det = +1$) to Block-UT `Householder-WY` $O(d)$ ($\det = \pm 1$)
 
-Because $SU(2)$ only contains proper rotations ($\det = +1$), it solves $A_5$ (60 even permutations) at `100%` yet hits a topological parity wall on full **$S_5$** (120 permutations, including odd transpositions with $\det = -1$). Extending `wilson-rope` to exact orthogonal reflections $H_t = I - \beta_t u_t u_t^\top \in O(d)$ via the Block-UT **Householder-WY** factor $T = (I + \text{strict\_tril}(B U U^\top))^{-1} B$ (verified to `6.04e-16` in `fp64`) breaks cleanly through $S_5$:
+Because $SU(2)$ only contains proper rotations ($\det = +1$), `su2_qkv` solved $A_5$ (60 even permutations) at `100%` yet stalled at `0.9%` tail accuracy on full **$S_5$** (120 permutations, including odd transpositions with $\det = -1$) in our 1,600-step benchmark. Extending `wilson-rope` to exact orthogonal reflections $H_t = I - \beta_t u_t u_t^\top \in O(d)$ via the Block-UT **Householder-WY** factor $T = (I + \text{strict\_tril}(B U U^\top))^{-1} B$ (verified to `≤ 1e-15` in `fp64` against sequential products) cleanly solves $S_5$ out to 16× OOD:
 
-#### A. Full 120-State Non-Abelian $S_5$ (Trained $L=32$, Evaluated out to $L=512$ = 16× OOD) & Real Python Code LM (`~5.1M`, Fixed-Target)
+#### A. Full 120-State Non-Abelian $S_5$ (Single Seed `42`, Trained $L=32$, Eval out to $L=512$ = 16× OOD)
 
-| Model | $S_5$ `L=32` | $S_5$ `L=256` | $S_5$ `L=512` (**Tail**) | Python LM `ctx=256 / 512 / 1024` PPL |
-|---|---:|---:|---:|---|
-| **Conventional RoPE** | 15.7% | 2.7% | 1.8% (0.8%) | 3.918 / 5.525 / 14.921 |
-| **`SU(2)` Full QKV** ($\det = +1$) | 24.9% | 3.8% | 2.4% (0.9%) | 3.905 / 6.316 / 18.188 |
-| **DeltaNet** ($\beta \in [0, 1]$) | 29.9% | 4.4% | 2.6% (0.8%) | — |
-| **Double-Sided Delta** ($\beta \in [0, 2]$) | 100.0% | 100.0% | 96.0% (85.1%) | — |
-| **`Householder-WY` $O(8)$ Gauge-RoPE** ($\beta \equiv 2$ lifted `no-op`) | **100.0%** | **100.0%** | **99.4% (98.1%)** | 4.114 / **4.257** / **4.963** |
-| **`Householder-WY` RNN** ($\beta \in [0, 2]$ + `k=4` conv, $O(1)$ mem) | **100.0%** | **100.0%** | **100.0% (99.8%)** | **3.423 / 3.303 / 3.400** |
+| Model (`~341k–364k` params, no conv / no base RoPE; recurrent arms init $S_{-1}=I$) | $S_5$ `L=32` | $S_5$ `L=256` | $S_5$ `L=512` (**Tail**) |
+|---|---:|---:|---:|
+| **Conventional RoPE** | 15.7% | 2.7% | 1.8% (0.8%) |
+| **`SU(2)` Full QKV** ($\det = +1$) | 24.9% | 3.8% | 2.4% (0.9%) |
+| **DeltaNet** ($\beta \in [0, 1]$) | 29.9% | 4.4% | 2.6% (0.8%) |
+| **Double-Sided Delta** ($\beta \in [0, 2]$) | 100.0% | 100.0% | 96.0% (85.1%) |
+| **`Householder-WY` $O(8)$ Gauge-RoPE** ($\beta \equiv 2$) | **100.0%** | **100.0%** | **99.4% (98.1%)** |
+| **`Householder-WY` RNN** ($\beta \in [0, 2]$) | **100.0%** | **100.0%** | **100.0% (99.8%)** |
+
+*(Note: raw `100.0%` entries include `99.95%–99.98%` rounded to 1 decimal place. In the historical R6 ~5.1M LM scout (`results/r6_householder_s5_and_code.json`), `householder_wy_rnn` used a `k=4` causal short-conv front-end and parameter counts spanned `4.95M–5.14M`; Round 7 below removes the short-conv confounder completely.)*
 
 ![Round 6: Block UT Householder-WY O(d) on S_5 & Python Code LM](results/r6_householder_s5_and_code.png)
 
-#### B. Register-Resident Fused Triton $O(8)$ Kernel Benchmark (Tesla T4, `B=8, dim=384, H=6, FP16`)
-Keeps $W_t \in O(8)$ 100% in SRAM registers and recovers $W_{t-1} = H_t W_t$ in the backward pass using $H_t^{-1} = H_t$ (**zero $W_t$ HBM trajectory buffer** — lower peak VRAM than even `SU(2)` Triton at `T >= 512`!). Verified against PyTorch autograd from `T=17` (`fwd 1.43e-6`, `dQKV 5.96e-6`, `dU 1.28e-5`) to `T=1024` (`fwd 9.21e-6`, `dQKV 7.53e-5`, `dU 3.23e-4`):
+#### B. Fused Triton $O(8)$ Kernel Benchmark (Tesla T4, Full Attention Layer Fwd+Bwd, `B=8, dim=384, H=6, FP16`)
+Avoids storing the $O(T \cdot d^2)$ $W_t$ trajectory buffer in HBM by saving only $W_{\text{last}}$ and recovering $W_{t-1} = H_t W_t$ in backward via exact $H_t^{-1} = H_t$ (with a shared orthogonal degenerate-vector policy `||u|| <= 1e-6 -> e_{d-1}` verified in CUDA+Triton regression tests across `D=4, 8, 16` × `T=1, 19, 256` and `T=1024`). Memory values below are PyTorch CUDA peak allocated MiB (measured in one shared session across all 4 modules; recurrent `O(1)` memory for `HouseholderWYRecurrentMixer` refers to inference recurrent state, while chunkwise training materializes sequence-length activations):
 
 | Seq Len `T` | Vanilla RoPE | `SU(2)` Triton | `O(8)` PyTorch Block-UT | **`O(8)` Fused Triton** | Speedup vs PyTorch | VRAM Savings vs PyTorch |
 |---:|---:|---:|---:|---:|---:|---:|
-| `256` | 2.63 ms (50.1 MB) | 4.53 ms (76.2 MB) | 34.72 ms (261.2 MB) | **4.97 ms (78.9 MB)** | **6.99×** | **3.31×** |
-| `512` | 3.83 ms (79.7 MB) | 5.52 ms (124.1 MB) | 71.28 ms (491.3 MB) | **8.03 ms (120.7 MB)** | **8.88×** | **4.07×** |
-| `1024` | 8.55 ms (121.7 MB) | 11.55 ms (210.3 MB) | 148.07 ms (957.1 MB) | **16.60 ms (204.8 MB)** | **8.92×** | **4.67×** |
-| `2048` | 21.42 ms (207.1 MB) | 27.48 ms (385.4 MB) | 311.26 ms (1882.8 MB) | **37.70 ms (373.1 MB)** | **8.26×** | **5.05×** |
+| `256` | 2.63 ms (50.1 MiB) | 4.53 ms (76.2 MiB) | 34.72 ms (261.2 MiB) | **4.97 ms (78.9 MiB)** | **6.99×** | **3.31×** |
+| `512` | 3.83 ms (79.7 MiB) | 5.52 ms (124.1 MiB) | 71.28 ms (491.3 MiB) | **8.03 ms (120.7 MiB)** | **8.88×** | **4.07×** |
+| `1024` | 8.55 ms (121.7 MiB) | 11.55 ms (210.3 MiB) | 148.07 ms (957.1 MiB) | **16.60 ms (204.8 MiB)** | **8.92×** | **4.67×** |
+| `2048` | 21.42 ms (207.1 MiB) | 27.48 ms (385.4 MiB) | 311.26 ms (1882.8 MiB) | **37.70 ms (373.1 MiB)** | **8.26×** | **5.05×** |
 
-![Round 6: Register-Resident Fused Triton O(8) Householder-WY Benchmark](results/r6_householder_triton.png)
+![Round 6: Fused Triton O(8) Householder-WY Benchmark](results/r6_householder_triton.png)
+
+#### C. Round 7: Strictly Conv-Matched 15.1M Real Python Code LM (Zero Short-Conv Confounder!)
+Using the exact Round 5 corpus manifest (`8d7e8ee1bc9038ce`), identical 16,384 fixed validation targets across `ctx=256/512/1024`, identical per-step batch RNG, `use_conv=False` across all 5 arms (`15.08M–15.10M` params, seed `42`, `lr=1e-3`, `900` steps, autocast-safe FP32 WY cores):
+
+| Model (`15.08M–15.10M`, ZERO short-conv) | Speed (T4 FP16) | `ctx=256` (ID) | `ctx=512` (2× OOD) | `ctx=1024` (4× OOD) | Struct Acc (`256 / 512 / 1024`) |
+|---|---:|---:|---:|---:|---|
+| **Conventional 32-Freq RoPE** | 60.9k tok/s | 3.700 | 4.860 | 9.596 | 53.0% / 48.1% / 34.8% |
+| **`SU(2)` Full QKV (Triton)** | 55.9k tok/s | 4.253 | 4.364 | 5.464 | 47.6% / 47.2% / 38.2% |
+| **`O(8)` Householder-WY (Triton)** | 39.3k tok/s | 3.764 | 3.909 | 4.995 | 52.6% / 51.4% / 38.7% |
+| **`WY-RNN` (No Conv, $O(1)$ state)** | 27.4k tok/s | 3.412 | 3.534 | **4.084** | **59.8% / 63.3% / 61.0%** |
+| **`Hybrid WY-RNN + O(8) Attn`** *(2× smaller KV)* | 32.4k tok/s | **3.282** | **3.486** | 5.400 | 57.6% / 57.6% / 47.2% |
+
+![Round 7: Strictly Conv-Matched 15.1M Python Code LM](results/r7_15m_householder_hybrid.png)
 
 ---
 
