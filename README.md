@@ -102,6 +102,14 @@ Fuses `su2_exp` + causal Wilson-line scan + `Q/K/V/O` quaternion rotations (forw
 
 ---
 
+## Related Work
+
+- **PaTH Attention** (Yang et al., 2025) accumulates data-dependent non-commuting Householder reflections for state tracking using a custom chunked attention kernel; `wilson-rope` explores compact block-diagonal $SU(2)$ unit quaternions with full $Q/K/V$ + output transport so standard unmodified FlashAttention / SDPA can be reused directly.
+- **LieRE** (Ostmeier et al., 2024) and **Quaternion / Clifford RoPE** generalize RoPE via Lie groups and rotors for static relative positions.
+- **Attention as Lattice Gauge Theory** (Sarkar et al., 2026) formalizes relational attention through Wilson lines and Wilson loops.
+
+---
+
 ## Repository Layout
 
 - `wilson_rope/` — reusable `WilsonGaugeAttention` module + fused Triton / PyTorch fallback kernels
