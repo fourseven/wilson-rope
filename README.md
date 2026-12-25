@@ -1,6 +1,6 @@
 # wilson-rope
 
-**Non-Abelian $SU(2)$ Wilson-Line Positional Encoding for Transformers** — with fused Triton forward/backward kernels that run **14–17× faster than unfused PyTorch $SU(2)$** (with **26–33% attention-layer latency overhead** vs our repeated-frequency RoPE microbenchmark on a Tesla T4, and comparable end-to-end training throughput at ~15.1M approximately parameter-matched scale).
+**Non-Abelian $SU(2)$ & $O(d)$ Householder-WY Wilson-Line Positional Encoding for Transformers** — with register-resident fused Triton forward/backward kernels (`SU(2)` **14–17× faster** than unfused PyTorch; $O(8)$ Householder-WY **7.0–8.9× faster** and **3.3–5.1× less VRAM** than PyTorch with zero $W_t$ trajectory buffer).
 
 ---
 
@@ -29,18 +29,36 @@ $$o_m = W_m \otimes \text{SDPA}(\tilde{q}, \tilde{k}, \tilde{v})_m = \sum_{n \le
 
 ```python
 import torch
-from wilson_rope import WilsonGaugeAttention
+from wilson_rope import (
+    WilsonGaugeAttention,
+    HouseholderWYGaugeAttention,
+    HouseholderWYRecurrentMixer,
+)
 
-attn = WilsonGaugeAttention(
+# 1. Compact SU(2) Wilson-Line Attention (det = +1)
+attn_su2 = WilsonGaugeAttention(
     dim=384,
     n_heads=6,          # head_dim=64 -> 16 SU(2) quaternion blocks per head
     mode="su2_qkv",     # 'rope' | 'abelian_qkv' | 'su2_qk' | 'su2_qkv' | 'su2_hybrid'
     init_alpha=0.02,    # small nonzero gate initialization for smooth LM training
 ).cuda()
 
+# 2. Full Orthogonal O(8) Householder-WY Attention (det = +-1, breaks S_5 parity wall!)
+attn_od = HouseholderWYGaugeAttention(
+    dim=384,
+    n_heads=6,          # head_dim=64 -> 8 O(8) Householder blocks per head
+    block_d=8,
+    use_base_rope=True, # zero-init near lifted axis e_7 + conventional RoPE
+).cuda()
+
+# 3. O(1)-Memory Block-UT Householder-WY Recurrent Mixer (beta in [0, 2])
+rnn_wy = HouseholderWYRecurrentMixer(dim=384, n_heads=6).cuda()
+
 x = torch.randn(4, 256, 384, device="cuda")
 with torch.autocast("cuda", dtype=torch.float16):
-    y = attn(x)         # uses fused Triton kernels automatically on CUDA
+    y_su2 = attn_su2(x)  # fused Triton SU(2) kernel
+    y_od = attn_od(x)    # register-resident fused Triton O(8) kernel (zero W_t buffer)
+    y_wy = rnn_wy(x)     # exact Block-UT Householder-WY recurrence
 ```
 
 ---
@@ -107,6 +125,37 @@ At `lr=1e-3`, **`SU(2)` Full QKV** beat both conventional 32-frequency RoPE and 
 
 ---
 
+### 5. Round 6: Lifting Beyond $SU(2)$ ($\det = +1$) to Block-UT `Householder-WY` $O(d)$ ($\det = \pm 1$)
+
+Because $SU(2)$ only contains proper rotations ($\det = +1$), it solves $A_5$ (60 even permutations) at `100%` yet hits a topological parity wall on full **$S_5$** (120 permutations, including odd transpositions with $\det = -1$). Extending `wilson-rope` to exact orthogonal reflections $H_t = I - \beta_t u_t u_t^\top \in O(d)$ via the Block-UT **Householder-WY** factor $T = (I + \text{strict\_tril}(B U U^\top))^{-1} B$ (verified to `6.04e-16` in `fp64`) breaks cleanly through $S_5$:
+
+#### A. Full 120-State Non-Abelian $S_5$ (Trained $L=32$, Evaluated out to $L=512$ = 16× OOD) & Real Python Code LM (`~5.1M`, Fixed-Target)
+
+| Model | $S_5$ `L=32` | $S_5$ `L=256` | $S_5$ `L=512` (**Tail**) | Python LM `ctx=256 / 512 / 1024` PPL |
+|---|---:|---:|---:|---|
+| **Conventional RoPE** | 15.7% | 2.7% | 1.8% (0.8%) | 3.918 / 5.525 / 14.921 |
+| **`SU(2)` Full QKV** ($\det = +1$) | 24.9% | 3.8% | 2.4% (0.9%) | 3.905 / 6.316 / 18.188 |
+| **DeltaNet** ($\beta \in [0, 1]$) | 29.9% | 4.4% | 2.6% (0.8%) | — |
+| **Double-Sided Delta** ($\beta \in [0, 2]$) | 100.0% | 100.0% | 96.0% (85.1%) | — |
+| **`Householder-WY` $O(8)$ Gauge-RoPE** ($\beta \equiv 2$ lifted `no-op`) | **100.0%** | **100.0%** | **99.4% (98.1%)** | 4.114 / **4.257** / **4.963** |
+| **`Householder-WY` RNN** ($\beta \in [0, 2]$ + `k=4` conv, $O(1)$ mem) | **100.0%** | **100.0%** | **100.0% (99.8%)** | **3.423 / 3.303 / 3.400** |
+
+![Round 6: Block UT Householder-WY O(d) on S_5 & Python Code LM](results/r6_householder_s5_and_code.png)
+
+#### B. Register-Resident Fused Triton $O(8)$ Kernel Benchmark (Tesla T4, `B=8, dim=384, H=6, FP16`)
+Keeps $W_t \in O(8)$ 100% in SRAM registers and recovers $W_{t-1} = H_t W_t$ in the backward pass using $H_t^{-1} = H_t$ (**zero $W_t$ HBM trajectory buffer** — lower peak VRAM than even `SU(2)` Triton at `T >= 512`!). Verified against PyTorch autograd from `T=17` (`fwd 1.43e-6`, `dQKV 5.96e-6`, `dU 1.28e-5`) to `T=1024` (`fwd 9.21e-6`, `dQKV 7.53e-5`, `dU 3.23e-4`):
+
+| Seq Len `T` | Vanilla RoPE | `SU(2)` Triton | `O(8)` PyTorch Block-UT | **`O(8)` Fused Triton** | Speedup vs PyTorch | VRAM Savings vs PyTorch |
+|---:|---:|---:|---:|---:|---:|---:|
+| `256` | 2.63 ms (50.1 MB) | 4.53 ms (76.2 MB) | 34.72 ms (261.2 MB) | **4.97 ms (78.9 MB)** | **6.99×** | **3.31×** |
+| `512` | 3.83 ms (79.7 MB) | 5.52 ms (124.1 MB) | 71.28 ms (491.3 MB) | **8.03 ms (120.7 MB)** | **8.88×** | **4.07×** |
+| `1024` | 8.55 ms (121.7 MB) | 11.55 ms (210.3 MB) | 148.07 ms (957.1 MB) | **16.60 ms (204.8 MB)** | **8.92×** | **4.67×** |
+| `2048` | 21.42 ms (207.1 MB) | 27.48 ms (385.4 MB) | 311.26 ms (1882.8 MB) | **37.70 ms (373.1 MB)** | **8.26×** | **5.05×** |
+
+![Round 6: Register-Resident Fused Triton O(8) Householder-WY Benchmark](results/r6_householder_triton.png)
+
+---
+
 ## Honest Limitations & Open Controls
 
 1. **Unexplained run-to-run variability between R3 and R4 `SU(2) Full QKV`:** Both runs used seed 42, identical initial weights, and identical architecture (`15,087,360` params), yet R3 converged to `2.960 / 3.890 / 6.501` while R4 converged to `3.702 / 4.400 / 5.000`. These are **not** independent seed replicates; FP16 `GradScaler` step skips or GPU nondeterminism remain plausible causes. In the directly controlled R4 run alone, `SU(2) QKV` beat `SU(2) QK-Only` at long context (`ctx=512, 1024`) while `SU(2) QK-Only` had lower in-distribution PPL (`3.237` vs `3.702`), and `Abelian U(1) QKV` beat repeated-frequency RoPE across all metrics.
@@ -127,10 +176,10 @@ At `lr=1e-3`, **`SU(2)` Full QKV** beat both conventional 32-frequency RoPE and 
 
 ## Repository Layout
 
-- `wilson_rope/` — reusable `WilsonGaugeAttention` module + fused Triton / PyTorch fallback kernels
-- `experiments/` — historical Round 1–4 scripts (`exp1` through `r4`)
+- `wilson_rope/` — reusable `WilsonGaugeAttention`, `HouseholderWYGaugeAttention`, and `HouseholderWYRecurrentMixer` modules + fused Triton & exact Block-UT PyTorch kernels
+- `experiments/` — Round 1–6 scripts (`exp1` through `r6`)
 - `results/` — raw JSON metrics and PNG charts from every T4 run
-- `tests/test_wilson_rope.py` — unit tests (Wilson-line cancellation, $\alpha=0$ repeated-frequency RoPE equivalence, strict causality, `T=1`, non-contiguous inputs, FP16/BF16 zero-vector gradients, and input validation)
+- `tests/test_wilson_rope.py` — unit tests (SU(2) Wilson-line cancellation, $\alpha=0$ RoPE equivalence, Block-UT `Householder-WY` `fp64 <= 2e-14` exactness, $O(8)$ cross-chunk transport & causality, `T=1`, FP16/BF16 zero-vector gradients, and input validation)
 
 ```bash
 pip install -e .

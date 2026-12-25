@@ -9,6 +9,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .triton_kernels import fused_wilson_out, fused_wilson_qkv
+from .householder_wy import (
+    chunkwise_householder_wy_rnn,
+    fused_householder_out,
+    fused_householder_qkv,
+)
 
 
 VALID_MODES = ("rope", "abelian_qkv", "su2_qk", "su2_qkv", "su2_hybrid")
@@ -135,3 +140,148 @@ class WilsonGaugeAttention(nn.Module):
             out = self._apply_gauge(x, q, k, v)
 
         return self.proj(out.transpose(1, 2).contiguous().view(B, T, C))
+
+
+class HouseholderWYGaugeAttention(nn.Module):
+    """Causal multi-head attention with Non-Abelian O(block_d) Householder-WY Parallel Transport.
+
+    Extends WilsonGaugeAttention beyond SU(2) (det = +1) to full orthogonal O(d) (det = +-1):
+      - Each token emits a unit reflection vector u_t in R^d (H_t = I - 2 u_t u_t^T, det = -1).
+      - Breaks the SU(2) parity wall on full S_5 (120 states) via lifted det=-1 no-op reflection.
+      - When use_base_rope=True, u_t initializes near the lifted axis e_{d-1} so H_t acts as +I
+        on coordinates 0..d-2 at init while base RoPE handles positional encoding; tilting u_t
+        smoothly activates full non-abelian O(d) transport.
+      - Automatically uses the register-resident fused Triton kernel on CUDA (for block_d in {4, 8, 16})
+        with exact Block UT Householder-WY fallback on CPU / FP64.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        n_heads: int = 8,
+        block_d: int = 8,
+        use_base_rope: bool = True,
+        init_alpha: float = 0.05,
+        rope_base: float = 10000.0,
+        chunk_size: int = 32,
+    ):
+        super().__init__()
+        if dim % n_heads != 0:
+            raise ValueError(f"dim ({dim}) must be divisible by n_heads ({n_heads})")
+        self.dim = dim
+        self.n_heads = n_heads
+        self.head_dim = dim // n_heads
+        if self.head_dim % block_d != 0:
+            raise ValueError(f"head_dim ({self.head_dim}) must be divisible by block_d ({block_d})")
+        self.block_d = block_d
+        self.n_blocks = self.head_dim // block_d
+        self.use_base_rope = use_base_rope
+        self.chunk_size = chunk_size
+
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.proj = nn.Linear(dim, dim, bias=False)
+        self.refl_proj = nn.Linear(dim, n_heads * self.n_blocks * block_d, bias=True)
+
+        if use_base_rope:
+            nn.init.normal_(self.refl_proj.weight, std=0.02)
+            nn.init.zeros_(self.refl_proj.bias)
+            self.alpha = nn.Parameter(
+                torch.full((1, n_heads, 1, self.n_blocks, 1), float(init_alpha), dtype=torch.float32)
+            )
+            inv_freq = 1.0 / (rope_base ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim))
+            self.register_buffer("inv_freq", inv_freq)
+        else:
+            nn.init.normal_(self.refl_proj.weight, std=0.1)
+            nn.init.zeros_(self.refl_proj.bias)
+            self.alpha = None
+
+    def _apply_conv_rope(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        T = q.shape[2]
+        pos = torch.arange(T, device=q.device, dtype=torch.float32)
+        freqs = torch.einsum("t,d->td", pos, self.inv_freq)
+        cos, sin = freqs.cos()[None, None], freqs.sin()[None, None]
+
+        def rot(z: torch.Tensor) -> torch.Tensor:
+            zf = z.float()
+            z1, z2 = zf[..., 0::2], zf[..., 1::2]
+            return torch.stack([z1 * cos - z2 * sin, z1 * sin + z2 * cos], dim=-1).flatten(-2).to(z.dtype)
+
+        return rot(q), rot(k)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, C = x.shape
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        q = q.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        v = v.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+
+        if self.use_base_rope:
+            q, k = self._apply_conv_rope(q, k)
+
+        raw = self.refl_proj(x).view(B, T, self.n_heads, self.n_blocks, self.block_d).permute(0, 2, 1, 3, 4).float()
+        if self.use_base_rope:
+            e_last = torch.zeros(self.block_d, device=x.device, dtype=torch.float32)
+            e_last[-1] = 1.0
+            u = e_last.view(1, 1, 1, 1, self.block_d) + self.alpha.float() * raw
+        else:
+            u = raw
+
+        qb = q.contiguous().view(B, self.n_heads, T, self.n_blocks, self.block_d)
+        kb = k.contiguous().view(B, self.n_heads, T, self.n_blocks, self.block_d)
+        vb = v.contiguous().view(B, self.n_heads, T, self.n_blocks, self.block_d)
+
+        qr, kr, vr = fused_householder_qkv(u, qb, kb, vb, chunk_size=self.chunk_size)
+        out = F.scaled_dot_product_attention(qr.flatten(-2), kr.flatten(-2), vr.flatten(-2), is_causal=True)
+        out_b = out.contiguous().view(B, self.n_heads, T, self.n_blocks, self.block_d)
+        out_unrot = fused_householder_out(u, out_b, chunk_size=self.chunk_size).flatten(-2)
+        return self.proj(out_unrot.transpose(1, 2).contiguous().view(B, T, C))
+
+
+class HouseholderWYRecurrentMixer(nn.Module):
+    """O(1)-memory Block UT Householder-WY Recurrent Mixer with negative eigenvalues (beta in [0, 2]).
+
+    Computes exact chunkwise parallel recurrence:
+        S_t = (I - beta_t k_t k_t^T) S_{t-1} + beta_t k_t v_t^T,   beta_t in [0, 2]
+        y_t^T = q_t^T S_t
+    using exact UT factor T = (I + strict_tril(B K K^T))^{-1} B.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        n_heads: int = 8,
+        chunk_size: int = 32,
+        use_conv: bool = True,
+        init_eye: bool = False,
+    ):
+        super().__init__()
+        if dim % n_heads != 0:
+            raise ValueError(f"dim ({dim}) must be divisible by n_heads ({n_heads})")
+        self.dim = dim
+        self.n_heads = n_heads
+        self.head_dim = dim // n_heads
+        self.chunk_size = chunk_size
+        self.use_conv = use_conv
+        self.init_eye = init_eye
+
+        if use_conv:
+            self.conv = nn.Conv1d(dim, dim, kernel_size=4, padding=3, groups=dim)
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.beta_proj = nn.Linear(dim, n_heads, bias=True)
+        self.out_gate = nn.Linear(dim, dim, bias=False)
+        self.out_norm_weight = nn.Parameter(torch.ones(self.head_dim))
+        self.proj = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, C = x.shape
+        xc = F.silu(self.conv(x.transpose(1, 2))[:, :, :T].transpose(1, 2)) if self.use_conv else x
+        q, k, v = self.qkv(xc).chunk(3, dim=-1)
+        q = F.normalize(q.view(B, T, self.n_heads, self.head_dim).transpose(1, 2).float(), dim=-1, eps=1e-6).to(x.dtype)
+        k = F.normalize(k.view(B, T, self.n_heads, self.head_dim).transpose(1, 2).float(), dim=-1, eps=1e-6).to(x.dtype)
+        v = v.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        beta = 2.0 * torch.sigmoid(self.beta_proj(xc).transpose(1, 2))
+
+        out = chunkwise_householder_wy_rnn(q, k, v, beta, chunk_size=self.chunk_size, init_eye=self.init_eye)
+        out = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + 1e-6) * self.out_norm_weight
+        out = out.transpose(1, 2).contiguous().view(B, T, C) * F.silu(self.out_gate(x))
+        return self.proj(out)
