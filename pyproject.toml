@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wilson-rope"
+version = "0.1.0"
+description = "Non-Abelian SU(2) Gauge-Covariant Positional Encoding (Wilson Lines) with Fused Triton Kernels"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "torch>=2.4",
+    "numpy",
+]
+
+[project.optional-dependencies]
+gpu = ["triton>=3.0"]
+experiments = ["matplotlib"]
+
+[tool.setuptools.packages.find]
+include = ["wilson_rope*"]

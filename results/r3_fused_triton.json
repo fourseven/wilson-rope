@@ -1,0 +1,42 @@
+{
+  "256": {
+    "rope_ms": 4.33,
+    "rope_mb": 85.3,
+    "fused_ms": 5.48,
+    "fused_mb": 151.4,
+    "pt_ms": 76.93,
+    "pt_mb": 332.4,
+    "overhead_vs_rope": 1.27,
+    "speedup_vs_pt": 14.05
+  },
+  "512": {
+    "rope_ms": 7.25,
+    "rope_mb": 149.8,
+    "fused_ms": 9.64,
+    "fused_mb": 279.6,
+    "pt_ms": 165.05,
+    "pt_mb": 680.4,
+    "overhead_vs_rope": 1.33,
+    "speedup_vs_pt": 17.12
+  },
+  "1024": {
+    "rope_ms": 17.47,
+    "rope_mb": 278.8,
+    "fused_ms": 22.61,
+    "fused_mb": 538.1,
+    "pt_ms": 355.28,
+    "pt_mb": 1414.7,
+    "overhead_vs_rope": 1.29,
+    "speedup_vs_pt": 15.72
+  },
+  "2048": {
+    "rope_ms": 48.07,
+    "rope_mb": 536.2,
+    "fused_ms": 60.59,
+    "fused_mb": 1054.5,
+    "pt_ms": null,
+    "pt_mb": null,
+    "overhead_vs_rope": 1.26,
+    "speedup_vs_pt": null
+  }
+}
