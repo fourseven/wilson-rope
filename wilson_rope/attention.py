@@ -11,26 +11,27 @@ import torch.nn.functional as F
 from .triton_kernels import fused_wilson_out, fused_wilson_qkv
 
 
-class WilsonGaugeAttention(nn.Module):
-    """Causal multi-head self-attention with Yang-Mills SU(2) Wilson-line parallel transport.
+VALID_MODES = ("rope", "abelian_qkv", "su2_qk", "su2_qkv", "su2_hybrid")
 
-    Drop-in replacement for standard RoPE attention:
-      - Computes local su(2) generator omega_t = (2*inv_freq, 0, 0) + alpha * pi * tanh(W_gauge x_t)
-      - Scans unit quaternions W_t = g_t (x) ... (x) g_0 via fused Triton kernel
+
+class WilsonGaugeAttention(nn.Module):
+    """Causal multi-head self-attention with Non-Abelian SU(2) Wilson-line parallel transport.
+
+    Drop-in replacement for repeated-frequency RoPE attention:
+      - Computes local su(2) generator omega_t = (base_sign * 2 * inv_freq, 0, 0) + alpha * pi * tanh(W_gauge x_t)
+      - Scans unit quaternions W_t = g_t (x) ... (x) g_0 via fused Triton kernel (or PyTorch fallback)
       - Applies W_t^dag to Q, K, V, runs standard FlashAttention / SDPA, and rotates output by W_t
-      - Reduces identically to flat U(1) RoPE when alpha = 0 (and V transport is disabled).
+      - With base_sign=-1.0 (default), W_t^dag rotates by +t * inv_freq, reducing identically to
+        repeated-frequency RoPE when alpha = 0 and V transport is disabled ('su2_qk').
+        (Historical R1-R4 experiment scripts used base_sign=+1.0, i.e. opposite coordinate chirality.)
 
     Args:
         dim: Model hidden dimension (must be divisible by n_heads * 4).
-        n_heads: Number of attention heads.
-        mode: One of:
-            - 'rope': standard flat abelian U(1) RoPE
-            - 'abelian_qkv': data-dependent commutative U(1) gauge QKV transport
-            - 'su2_qk': non-abelian SU(2) Wilson line on Q, K only
-            - 'su2_qkv': full gauge-covariant non-abelian SU(2) on Q, K, V + output (recommended)
-            - 'su2_hybrid': half RoPE heads + half SU(2) QKV heads
-        init_alpha: Initial curvature gate amplitude (0.02 recommended for language/code; 0.5 for group tracking).
-        rope_base: Base frequency for standard RoPE drift.
+        n_heads: Number of attention heads (must be >= 2 for 'su2_hybrid').
+        mode: One of 'rope', 'abelian_qkv', 'su2_qk', 'su2_qkv', 'su2_hybrid'.
+        init_alpha: Initial learned gate amplitude (0.02 recommended for LM/code; 0.5 for group tracking).
+        rope_base: Base frequency for repeated-frequency RoPE drift.
+        base_sign: Sign of base drift (-1.0 matches RoPE sign convention; +1.0 matches historical R1-R4 scripts).
     """
 
     def __init__(
@@ -40,10 +41,17 @@ class WilsonGaugeAttention(nn.Module):
         mode: str = "su2_qkv",
         init_alpha: float = 0.02,
         rope_base: float = 10000.0,
+        base_sign: float = -1.0,
     ):
         super().__init__()
+        if mode not in VALID_MODES:
+            raise ValueError(f"Unknown mode {mode!r}; expected one of {VALID_MODES}")
         if dim % n_heads != 0:
             raise ValueError(f"dim ({dim}) must be divisible by n_heads ({n_heads})")
+        if mode == "su2_hybrid" and n_heads < 2:
+            raise ValueError(f"mode='su2_hybrid' requires n_heads >= 2, got {n_heads}")
+        if base_sign not in (-1.0, 1.0):
+            raise ValueError(f"base_sign must be -1.0 or +1.0, got {base_sign}")
         self.dim = dim
         self.n_heads = n_heads
         self.head_dim = dim // n_heads
@@ -51,6 +59,7 @@ class WilsonGaugeAttention(nn.Module):
             raise ValueError(f"head_dim ({self.head_dim}) must be divisible by 4 for SU(2) blocks")
         self.n_quats = self.head_dim // 4
         self.mode = mode
+        self.base_sign = float(base_sign)
 
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
         self.proj = nn.Linear(dim, dim, bias=False)
@@ -64,7 +73,9 @@ class WilsonGaugeAttention(nn.Module):
             self.gauge_proj = nn.Linear(dim, self.n_gauge * self.n_quats * self.gen_dim, bias=True)
             nn.init.normal_(self.gauge_proj.weight, std=0.02)
             nn.init.zeros_(self.gauge_proj.bias)
-            self.alpha = nn.Parameter(torch.full((1, self.n_gauge, 1, self.n_quats, 1), init_alpha))
+            self.alpha = nn.Parameter(
+                torch.full((1, self.n_gauge, 1, self.n_quats, 1), float(init_alpha), dtype=torch.float32)
+            )
 
     def _apply_rope(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         T = q.shape[2]
@@ -82,8 +93,8 @@ class WilsonGaugeAttention(nn.Module):
     def _apply_gauge(self, x: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         B, Hg, T, _ = q.shape
         raw = self.gauge_proj(x).view(B, T, Hg, self.n_quats, self.gen_dim).permute(0, 2, 1, 3, 4).float()
-        # Negative sign so W_m^dag = R(+m * inv_freq) matches standard RoPE's exact sign convention
-        base = (-2.0 * self.inv_freq).view(1, 1, 1, self.n_quats, 1)
+        # base_sign=-1.0 gives W_m^dag = R(+m * inv_freq), matching repeated-frequency RoPE identically
+        base = (self.base_sign * 2.0 * self.inv_freq).view(1, 1, 1, self.n_quats, 1)
 
         if self.mode == "abelian_qkv":
             wx = base + self.alpha.float() * math.pi * torch.tanh(raw)

@@ -53,14 +53,22 @@ def quat_conj(q: torch.Tensor) -> torch.Tensor:
 
 def su2_exp(omega: torch.Tensor) -> torch.Tensor:
     """Exponential map su(2) -> SU(2): omega [..., 3] -> unit quaternion [..., 4].
-    Uses half-angle phi = ||omega|| / 2 so omega = (2*theta, 0, 0) equals exact 2D RoPE(theta).
+    Uses half-angle phi = ||omega|| / 2 so omega = (-2*theta, 0, 0) gives W_t^dag = R(+t*theta).
+    Computes sensitive norm/trig arithmetic in FP32 to avoid FP16 zero-vector NaN gradients.
     """
-    theta_sq = (omega * omega).sum(dim=-1, keepdim=True)
-    theta = torch.sqrt(theta_sq + 1e-12)
+    orig_dtype = omega.dtype
+    om = omega.float()
+    theta_sq = (om * om).sum(dim=-1, keepdim=True)
+    # Safe sqrt: clamp theta_sq away from 0 in the trig branch so unused branch never yields NaN grad
+    small = theta_sq <= 1e-8
+    safe_theta_sq = torch.where(small, torch.ones_like(theta_sq), theta_sq)
+    theta = torch.sqrt(safe_theta_sq)
     half = 0.5 * theta
-    scale = torch.where(theta > 1e-4, torch.sin(half) / theta, 0.5 - theta_sq / 48.0)
-    g = torch.cat([torch.cos(half), omega * scale], dim=-1)
-    return g / g.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    scale = torch.where(small, 0.5 - theta_sq / 48.0, torch.sin(half) / theta)
+    w = torch.where(small, 1.0 - theta_sq / 8.0, torch.cos(half))
+    g = torch.cat([w, om * scale], dim=-1)
+    g = g / g.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    return g.to(orig_dtype)
 
 
 def wilson_scan_pytorch(g: torch.Tensor) -> torch.Tensor:
@@ -476,6 +484,14 @@ def fused_wilson_qkv(
     v: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute causal SU(2) Wilson line W_t and apply W_t^dag to Q, K, V."""
+    if q.shape != k.shape or q.shape != v.shape:
+        raise ValueError(f"q, k, v shapes must match, got {q.shape}, {k.shape}, {v.shape}")
+    if q.ndim != 5 or q.shape[-1] != 4:
+        raise ValueError(f"Expected q, k, v shape [B, H, T, K, 4], got {q.shape}")
+    if omega.shape != (*q.shape[:-1], 3):
+        raise ValueError(f"Expected omega shape {(*q.shape[:-1], 3)}, got {omega.shape}")
+    if not (omega.device == q.device == k.device == v.device):
+        raise ValueError("omega, q, k, v must be on the same device")
     if HAS_TRITON and q.is_cuda:
         return _FusedWilsonQKV.apply(omega, q, k, v)
     return wilson_apply_qkv_pytorch(omega, q, k, v)
@@ -483,6 +499,10 @@ def fused_wilson_qkv(
 
 def fused_wilson_out(w: torch.Tensor, o: torch.Tensor) -> torch.Tensor:
     """Apply W_t to SDPA output O_t."""
+    if w.shape != o.shape or w.shape[-1] != 4:
+        raise ValueError(f"Expected matching quaternion shapes [..., 4], got w={w.shape}, o={o.shape}")
+    if w.device != o.device:
+        raise ValueError(f"w and o must be on the same device, got {w.device} vs {o.device}")
     if HAS_TRITON and o.is_cuda:
         return _FusedWilsonOut.apply(w, o)
     return wilson_apply_out_pytorch(w, o)
