@@ -92,6 +92,21 @@ Fuses `su2_exp` + causal Wilson-line scan + `Q/K/V/O` quaternion rotations (forw
 
 ---
 
+### 4. Round 5: 3-Seed Controlled Stability Sweep (Conventional 32-Freq RoPE + Fixed Target Tokens)
+To resolve the R3/R4 single-seed variance and all peer-review control items, we ran **3 independent seeds (`42, 137, 2026`)** at `lr=1e-3` using the packaged `WilsonGaugeAttention` (`base_sign=-1.0`), a **conventional 32-frequency RoPE** baseline, an **independent per-seed data RNG** (identical batches across models), `GradScaler` skip tracking, a SHA-256 corpus manifest (`8d7e8ee1bc9038ce`), and **fixed-target evaluation** (scoring the exact same `16,384` validation target tokens at `ctx=256`, `512`, and `1024`):
+
+| Model (`15.084M–15.087M`, 3 seeds, `900` steps) | Mean Speed | `ctx=256` (ID) | `ctx=512` (2× OOD) | `ctx=1024` (4× OOD) |
+|---|---:|---|---|---|
+| **Conventional 32-Freq RoPE** | 60.3k tok/s | 4.387 ± 0.605 | 5.113 ± 0.328 | 7.844 ± 1.052 |
+| **Abelian $U(1)$ QKV** (`α₀=0.02`) | 58.4k tok/s | **3.915 ± 0.447** | 4.900 ± 0.232 | 11.226 ± 4.157 |
+| **$SU(2)$ Full QKV** (`α₀=0.02`) | **59.3k tok/s** *(98.3% RoPE)* | 4.017 ± 0.225 | **4.326 ± 0.050** *(3/3 seeds)* | **5.687 ± 0.633** *(3/3 seeds)* |
+
+At `lr=1e-3`, **`SU(2)` Full QKV** beat both conventional 32-frequency RoPE and Abelian $U(1)$ QKV on **all 3 out of 3 seeds** at both `ctx=512` and `ctx=1024`, achieved the lowest seed-to-seed variance at every length, and ran at **98.3% of conventional RoPE's end-to-end training throughput**.
+
+![Round 5: 3-Seed Fixed-Target 15.1M Python Code LM](results/r5_wilson_multiseed.png)
+
+---
+
 ## Honest Limitations & Open Controls
 
 1. **Unexplained run-to-run variability between R3 and R4 `SU(2) Full QKV`:** Both runs used seed 42, identical initial weights, and identical architecture (`15,087,360` params), yet R3 converged to `2.960 / 3.890 / 6.501` while R4 converged to `3.702 / 4.400 / 5.000`. These are **not** independent seed replicates; FP16 `GradScaler` step skips or GPU nondeterminism remain plausible causes. In the directly controlled R4 run alone, `SU(2) QKV` beat `SU(2) QK-Only` at long context (`ctx=512, 1024`) while `SU(2) QK-Only` had lower in-distribution PPL (`3.237` vs `3.702`), and `Abelian U(1) QKV` beat repeated-frequency RoPE across all metrics.
