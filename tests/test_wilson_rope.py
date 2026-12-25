@@ -67,13 +67,25 @@ def test_strict_causality_and_t1_all_modes():
 
 
 def test_su2_exp_zero_vector_finite_gradients_all_dtypes():
-    for dt in (torch.float32, torch.float16, torch.bfloat16):
+    for dt in (torch.float32, torch.float16, torch.bfloat16, torch.float64):
         v = torch.zeros(2, 3, dtype=dt, requires_grad=True)
         g = su2_exp(v)
+        assert g.dtype == dt
         assert torch.isfinite(g).all()
         g.sum().backward()
         assert torch.isfinite(v.grad).all(), f"Non-finite gradient for {dt}: {v.grad}"
         assert torch.allclose(v.grad.float(), torch.full((2, 3), 0.5), atol=1e-2)
+
+    # FP64 gradcheck across zero, tiny, small, and O(1) norms
+    for s in (0.0, 1e-5, 0.01, 1.0):
+        torch.manual_seed(10)
+        x64 = (torch.randn(4, 3, dtype=torch.float64) * s).requires_grad_(True)
+        assert torch.autograd.gradcheck(su2_exp, (x64,))
+
+    # Integer inputs return valid FP32 unit quaternions
+    g_int = su2_exp(torch.tensor([1, 2, 3]))
+    assert g_int.dtype == torch.float32
+    assert (g_int.norm() - 1.0).abs().item() < 1e-6
 
 
 def test_validation_errors():

@@ -53,11 +53,13 @@ def quat_conj(q: torch.Tensor) -> torch.Tensor:
 
 def su2_exp(omega: torch.Tensor) -> torch.Tensor:
     """Exponential map su(2) -> SU(2): omega [..., 3] -> unit quaternion [..., 4].
-    Uses half-angle phi = ||omega|| / 2 so omega = (-2*theta, 0, 0) gives W_t^dag = R(+t*theta).
-    Computes sensitive norm/trig arithmetic in FP32 to avoid FP16 zero-vector NaN gradients.
+    Uses half-angle phi = ||omega|| / 2 so omega = (-2*theta, 0, 0) gives W_t^dag = R(+(t+1)*theta).
+    Preserves FP64 precision when given float64 inputs, promotes low-precision/integer inputs
+    to FP32 for safe norm/trig arithmetic, and returns a floating-point unit quaternion.
     """
-    orig_dtype = omega.dtype
-    om = omega.float()
+    compute_dtype = torch.float64 if omega.dtype == torch.float64 else torch.float32
+    out_dtype = omega.dtype if omega.is_floating_point() else torch.float32
+    om = omega.to(compute_dtype)
     theta_sq = (om * om).sum(dim=-1, keepdim=True)
     # Safe sqrt: clamp theta_sq away from 0 in the trig branch so unused branch never yields NaN grad
     small = theta_sq <= 1e-8
@@ -67,8 +69,8 @@ def su2_exp(omega: torch.Tensor) -> torch.Tensor:
     scale = torch.where(small, 0.5 - theta_sq / 48.0, torch.sin(half) / theta)
     w = torch.where(small, 1.0 - theta_sq / 8.0, torch.cos(half))
     g = torch.cat([w, om * scale], dim=-1)
-    g = g / g.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-    return g.to(orig_dtype)
+    g = g / g.norm(dim=-1, keepdim=True).clamp_min(1e-12 if compute_dtype == torch.float64 else 1e-8)
+    return g.to(out_dtype)
 
 
 def wilson_scan_pytorch(g: torch.Tensor) -> torch.Tensor:
